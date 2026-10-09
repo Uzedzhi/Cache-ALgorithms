@@ -56,7 +56,6 @@ html/
 *.pdb
 random_data.txt
 cycles_data.txt
-out.txt
 
 ################################
 ########### VS CODE ############
