@@ -38,12 +38,12 @@ class TTwoQCache {
     std::size_t Capacity_;
 public:
     explicit TTwoQCache(std::size_t Capacity) : Capacity_(Capacity) {
-        CHECK_EX(Capacity >= 2, std::invalid_argument,  "Ошибка создания 2Q кеша: " 
+        CHECK_EX(Capacity >= 2, std::invalid_argument,  "Ошибка создания 2Q кеша: "
                                                         "нельзя создать кеш с емкостью меньше 2");
 
-        A1inCapacity_  = std::max<int>(1, Capacity / 4);
+        A1inCapacity_  = std::max<std::size_t>(1, Capacity / 4);
+        AmCapacity_    = Capacity - A1inCapacity_;
         A1outCapacity_ = Capacity / 2;
-        AmCapacity_    = Capacity - A1inCapacity_ - A1outCapacity_;
     }
 
     bool Contains(const KeyType& Key) const {
@@ -79,9 +79,9 @@ private:
     template <typename F>
     Eviction PromoteFromOutToAm(const KeyType& Key, typename TMap::iterator FoundIt, F SlowGetPage) {
         A1outList_.erase(FoundIt->second.Position);
+        KeyType LocalKey = Key;
         Entries_.erase(FoundIt);
-
-        return InsertIntoMainArea(Key, SlowGetPage);
+        return InsertIntoMainArea(LocalKey, SlowGetPage);
     }
 
     template <typename F> Eviction InsertIntoMainArea(const KeyType& Key, F SlowGetPage) {
@@ -111,7 +111,7 @@ private:
             VictimIt->second.Location = ETwoQLocation::A1out;
             VictimIt->second.Page.reset(); // A1out хранит только историю, не данные
             A1outList_.splice(A1outList_.begin(), A1inList_, VictimIt->second.Position);
-            
+
             if (A1outList_.size() > A1outCapacity_) {
                 const KeyType GhostDrop = A1outList_.back();
                 A1outList_.pop_back();

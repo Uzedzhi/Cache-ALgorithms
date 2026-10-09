@@ -13,10 +13,10 @@ std::vector<int> ReadDataAndCapacities(std::vector<SCacheLevelConfig>& LevelConf
               "В конфиге заявлено " + std::to_string(LevelConfigs.size()) +
               " уровней кеша, но не хватает емкости для уровня " +
               std::to_string(Index + 1) + ".\n");
-        
+
         LevelConfigs[Index].Capacity = Capacity;
     }
-        
+
     std::size_t DataCount = 0;
     CHECK(InputStream >> DataCount,
           "В входном потоке нету данных после емкостей для кешей.\n");
