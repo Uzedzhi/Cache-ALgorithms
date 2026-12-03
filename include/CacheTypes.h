@@ -1,7 +1,10 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string_view>
+
+using KeyType = std::uint64_t;
 
 enum ECacheAlgorithm {
     Lru,

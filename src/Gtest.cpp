@@ -12,6 +12,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -193,6 +194,33 @@ TEST(Lfu, HitCountOnKnownStream) {
     EXPECT_EQ(CountHits(Cache, {1, 3, 2, 5, 4, 3}), 0u);
 }
 
+TEST(Lfu, AdaptsWhenTheWorkingSetChanges) {
+    TLfuCache<int, int> Cache(3);
+    for (int i = 0; i < 24; ++i) {
+        Cache.Insert(1, SlowGetPage);
+        Cache.Insert(2, SlowGetPage);
+    }
+    for (int i = 0; i < 80; ++i) {
+        Cache.Insert(3, SlowGetPage);
+        Cache.Insert(4, SlowGetPage);
+        Cache.Insert(5, SlowGetPage);
+    }
+    EXPECT_EQ(CountHits(Cache, {3, 4, 5, 3, 4, 5}), 6u);
+}
+
+TEST(Lfu, AgingBreaksNewFrequencyTiesByRecency) {
+    TLfuCache<int, int> Cache(3);
+    for (int i = 0; i < 3; ++i) Cache.Insert(1, SlowGetPage);
+    for (int i = 0; i < 2; ++i) Cache.Insert(2, SlowGetPage);
+    for (int i = 0; i < 18; ++i) Cache.Insert(3, SlowGetPage);
+
+    // On access 24, frequencies 3 and 2 both become 1. Key 1 is older.
+    const auto Result = Cache.Insert(4, SlowGetPage);
+    ASSERT_TRUE(Result.WasEvicted);
+    EXPECT_EQ(Result.EvictedKey, 1);
+    EXPECT_TRUE(Cache.Contains(2));
+}
+
 // ===================== 2Q =====================
 
 TEST(TwoQ, BasicContract) {
@@ -200,18 +228,59 @@ TEST(TwoQ, BasicContract) {
     CheckBasicContract<TTwoQCache<int, int>>(10, ECacheAlgorithm::TwoQ);
 }
 
+TEST(TwoQ, FillsSharedCapacityBeforeEvicting) {
+    TTwoQCache<int, int> Cache(8);
+    for (int Key = 1; Key <= 8; ++Key) {
+        EXPECT_FALSE(Cache.Insert(Key, SlowGetPage).WasEvicted) << Key;
+    }
+    for (int Key = 1; Key <= 8; ++Key) {
+        EXPECT_TRUE(Cache.Contains(Key)) << Key;
+    }
+
+    EXPECT_FALSE(Cache.Insert(1, SlowGetPage).WasEvicted);
+    const auto Result = Cache.Insert(9, SlowGetPage);
+    ASSERT_TRUE(Result.WasEvicted);
+    EXPECT_EQ(Result.EvictedKey, 1) << "Попадание не меняет порядок FIFO в A1in";
+    EXPECT_EQ(Result.EvictedPage, 1);
+}
+
 TEST(TwoQ, KeyFromA1outIsNotResidentButPromotedOnRepeat) {
-    TTwoQCache<int, int> Cache(8);                          // A1in = 2, A1out = 4, Am = 2
-    Cache.Insert(1, SlowGetPage);
-    Cache.Insert(2, SlowGetPage);
+    TTwoQCache<int, int> Cache(4);
+    for (int Key = 1; Key <= 5; ++Key) {
+        Cache.Insert(Key, SlowGetPage);
+    }
+    EXPECT_FALSE(Cache.Contains(1));
+    EXPECT_EQ(Cache.GetPage(1), nullptr);
 
-    const SCacheEviction<int> Result = Cache.Insert(3, SlowGetPage);   // 1 уходит из A1in в A1out
-    EXPECT_TRUE(Result.WasEvicted);
-    EXPECT_EQ(Result.EvictedKey, 1);
-    EXPECT_FALSE(Cache.Contains(1)) << "A1out хранит только историю, не данные";
+    int Loads = 0;
+    const auto Result = Cache.Insert(1, [&Loads](int Key) {
+        ++Loads;
+        return Key + 10;
+    });
+    ASSERT_TRUE(Result.WasEvicted);
+    EXPECT_EQ(Result.EvictedKey, 2);
+    EXPECT_EQ(Loads, 1);
+    ASSERT_NE(Cache.GetPage(1), nullptr);
+    EXPECT_EQ(*Cache.GetPage(1), 11);
+}
 
-    Cache.Insert(1, SlowGetPage);                      // повтор из A1out -> Am
+TEST(TwoQ, EvictsLruFromAmWhenA1inIsAtItsThreshold) {
+    TTwoQCache<int, int> Cache(4);
+    for (int Key : {1, 2, 3, 4, 5, 1, 2, 3, 1}) {
+        Cache.Insert(Key, SlowGetPage);
+    }
+
+    // A1in = {5}, Am in MRU order = {1, 3, 2}. K_in = 1.
+    const auto Result = Cache.Insert(6, SlowGetPage);
+    ASSERT_TRUE(Result.WasEvicted);
+    EXPECT_EQ(Result.EvictedKey, 2);
+    EXPECT_EQ(Result.EvictedPage, 2);
+    EXPECT_TRUE(Cache.Contains(5));
     EXPECT_TRUE(Cache.Contains(1));
+
+    // A victim from Am has no ghost record, so key 2 returns to A1in.
+    ASSERT_EQ(Cache.Insert(2, SlowGetPage).EvictedKey, 5);
+    EXPECT_EQ(Cache.Insert(7, SlowGetPage).EvictedKey, 6);
 }
 
 TEST(TwoQ, RepeatedKeyInA1inIsHit) {
@@ -297,6 +366,124 @@ TEST(Hierarchy, HitOnFirstLevelIsCountedOnce) {
 
 // ===================== свойства на случайных данных =====================
 
+TEST(Hierarchy, LoadsOnlyOnGlobalMissDuringEvictionAndPromotion) {
+    TCacheRealHierarchy<int, std::string> Hierarchy({{3, Lru}, {3, Lru}, {3, Lru}});
+    std::vector<int> Loaded;
+    auto Loader = [&](int Key) {
+        Loaded.push_back(Key);
+        return "page:" + std::to_string(Key);
+    };
+    for (int Key : {1, 2, 3, 4}) EXPECT_FALSE(Hierarchy.FindInsert(Key, Loader));
+    EXPECT_TRUE(Hierarchy.FindInsert(1, Loader)); // hit on L2, promotion to L1
+    EXPECT_EQ(Loaded, (std::vector<int>{1, 2, 3, 4}));
+    EXPECT_EQ(Hierarchy.GetHitCounts(), (std::vector<std::size_t>{0, 1, 0}));
+}
+
+TEST(Hierarchy, LoaderFailureDoesNotEvictResidentPages) {
+    TCacheRealHierarchy<int, std::string> Hierarchy({{3, Lru}, {3, Lru}});
+    auto Loader = [](int Key) { return std::to_string(Key); };
+    for (int Key : {1, 2, 3}) Hierarchy.FindInsert(Key, Loader);
+    auto FailingLoader = [](int) -> std::string { throw std::runtime_error("load failed"); };
+    EXPECT_THROW(Hierarchy.FindInsert(4, FailingLoader), std::runtime_error);
+    EXPECT_TRUE(Hierarchy.FindInsert(1, Loader));
+    EXPECT_EQ(Hierarchy.GetHitCounts(), (std::vector<std::size_t>{1, 0}));
+}
+
+TEST(Hierarchy, AllAlgorithmCombinationsLoadOnceAndPreservePageContents) {
+    const std::vector<ECacheAlgorithm> Algorithms = {Lru, Lfu, TwoQ, Lirs};
+    for (auto First : Algorithms) for (auto Second : Algorithms) for (auto Third : Algorithms) {
+        SCOPED_TRACE(std::string(CacheAlgorithmToString(First)) + "/" +
+                     std::string(CacheAlgorithmToString(Second)) + "/" +
+                     std::string(CacheAlgorithmToString(Third)));
+        TCacheRealHierarchy<int, std::string> Hierarchy({{3, First}, {3, Second}, {3, Third}});
+        std::unordered_map<int, std::string> LoadedPages;
+        int Calls = 0;
+        auto Loader = [&](int Key) {
+            std::string Page = std::to_string(Key) + ":load:" + std::to_string(++Calls);
+            LoadedPages[Key] = Page;
+            return Page;
+        };
+        for (int Key : MakeRandomStream(500, 20, 52)) {
+            const int Before = Calls;
+            const bool Hit = Hierarchy.FindInsert(Key, Loader);
+            ASSERT_EQ(Calls - Before, Hit ? 0 : 1);
+            for (std::size_t Index = 0; Index < 3; ++Index) {
+                // Read-only inspection of the copied level; do not mutate its iterators.
+                const auto Level = Hierarchy.GetLevel(Index);
+                std::visit([&](const auto& Cache) {
+                    for (int K = 0; K < 20; ++K) {
+                        if (const auto* Page = Cache.GetPage(K)) {
+                            EXPECT_EQ(*Page, LoadedPages.at(K));
+                        }
+                    }
+                }, Level);
+            }
+        }
+    }
+}
+
+TEST(PageTransfer, MovingCachesPreservesPageStorage) {
+    auto CheckMove = []<typename CacheType>(CacheType& Cache) {
+        const auto* OriginalPage = Cache.GetPage(1);
+        ASSERT_NE(OriginalPage, nullptr);
+        CacheType Moved(std::move(Cache));
+        ASSERT_EQ(Moved.GetPage(1), OriginalPage) << "move must transfer storage, not copy pages";
+        Cache = std::move(Moved);
+        ASSERT_EQ(Cache.GetPage(1), OriginalPage);
+    };
+    auto CheckReal = [&](auto Cache) {
+        Cache.Insert(1, SlowGetPage);
+        CheckMove(Cache);
+        if (::testing::Test::HasFatalFailure()) return;
+        Cache.Insert(1, SlowGetPage); // stored list iterators must remain valid
+    };
+    CheckReal(TLruCache<int, int>(3));
+    CheckReal(TLfuCache<int, int>(3));
+    CheckReal(TTwoQCache<int, int>(3));
+    CheckReal(TLirsCache<int, int>(3));
+    TIdealCache<int, int> Ideal(3, {1, 1});
+    Ideal.Insert(1, 0, SlowGetPage);
+    CheckMove(Ideal);
+    Ideal.Insert(1, 1, SlowGetPage);
+}
+
+TEST(PageTransfer, EveryRealAlgorithmReturnsEvictedContentsAndHidesGhosts) {
+    auto Check = []<typename CacheType>(CacheType Cache) {
+        std::unordered_map<int, std::string> ResidentPages;
+        int Calls = 0;
+        auto Loader = [&](int Key) {
+            return std::to_string(Key) + ":load:" + std::to_string(++Calls);
+        };
+        for (int Key : MakeRandomStream(3000, 260, 42)) {
+            const bool Hit = Cache.Contains(Key);
+            const int Before = Calls;
+            const auto Result = Cache.Insert(Key, Loader);
+            ASSERT_EQ(Calls - Before, Hit ? 0 : 1);
+            if (Result.WasEvicted) {
+                ASSERT_TRUE(Result.EvictedPage.has_value());
+                ASSERT_EQ(*Result.EvictedPage, ResidentPages.at(Result.EvictedKey));
+                ASSERT_EQ(Cache.GetPage(Result.EvictedKey), nullptr);
+                ResidentPages.erase(Result.EvictedKey);
+            } else {
+                ASSERT_FALSE(Result.EvictedPage.has_value());
+            }
+            ASSERT_NE(Cache.GetPage(Key), nullptr);
+            if (Hit) {
+                ASSERT_EQ(*Cache.GetPage(Key), ResidentPages.at(Key));
+            } else {
+                ASSERT_EQ(*Cache.GetPage(Key), std::to_string(Key) + ":load:" + std::to_string(Calls));
+                ResidentPages[Key] = *Cache.GetPage(Key);
+            }
+        }
+    };
+    for (std::size_t Capacity : {3u, 8u, 200u}) {
+        Check(TLruCache<int, std::string>(Capacity));
+        Check(TLfuCache<int, std::string>(Capacity));
+        Check(TTwoQCache<int, std::string>(Capacity));
+        Check(TLirsCache<int, std::string>(Capacity));
+    }
+}
+
 // Идеальный кеш по определению не может проиграть ни одному алгоритму той же ёмкости.
 TEST(Property, IdealIsNeverWorseThanRealAlgorithms) {
     for (unsigned Seed = 1; Seed <= 5; ++Seed) {
@@ -350,21 +537,34 @@ TEST(InputReader, ReadsCapacitiesAndData) {
                                                    {0, ECacheAlgorithm::Lfu}};
     std::istringstream Input("3 5\n4\n10 20 10 30");
 
-    const std::vector<int> DataStream = ReadDataAndCapacities(LevelConfigs, Input);
+    const std::vector<KeyType> DataStream = ReadDataAndCapacities(LevelConfigs, Input);
 
     EXPECT_EQ(LevelConfigs[0].Capacity, 3u);
     EXPECT_EQ(LevelConfigs[1].Capacity, 5u);
-    EXPECT_EQ(DataStream, (std::vector<int>{10, 20, 10, 30}));
+    EXPECT_EQ(DataStream, (std::vector<KeyType>{10, 20, 10, 30}));
 }
 
 TEST(InputReader, ReadsSingleLevelExample) {
     std::vector<SCacheLevelConfig> LevelConfigs = {{0, ECacheAlgorithm::Lfu}};
     std::istringstream Input("2 6 1 3 2 5 4 3");
 
-    const std::vector<int> DataStream = ReadDataAndCapacities(LevelConfigs, Input);
+    const std::vector<KeyType> DataStream = ReadDataAndCapacities(LevelConfigs, Input);
 
     EXPECT_EQ(LevelConfigs[0].Capacity, 2u);
-    EXPECT_EQ(DataStream, (std::vector<int>{1, 3, 2, 5, 4, 3}));
+    EXPECT_EQ(DataStream, (std::vector<KeyType>{1, 3, 2, 5, 4, 3}));
+}
+
+TEST(InputReader, Preserves64BitAddresses) {
+    std::vector<SCacheLevelConfig> LevelConfigs = {{0, ECacheAlgorithm::Lru}};
+    std::istringstream Input("3 6 1 4294967297 137422180332 1 4294967297 137422180332");
+    const auto DataStream = ReadDataAndCapacities(LevelConfigs, Input);
+    const std::vector<KeyType> Expected = {
+        1, 4294967297ULL, 137422180332ULL, 1, 4294967297ULL, 137422180332ULL
+    };
+    ASSERT_EQ(DataStream.size(), Expected.size());
+    for (std::size_t Index = 0; Index < Expected.size(); ++Index) {
+        EXPECT_EQ(DataStream[Index], Expected[Index]);
+    }
 }
 
 TEST(InputReader, ZeroElementsIsValid) {

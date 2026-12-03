@@ -6,7 +6,7 @@
 #include "../include/InputReader.h"
 #include "../MyCppLibs/sassert.h"
 
-std::vector<int> ReadDataAndCapacities(std::vector<SCacheLevelConfig>& LevelConfigs, std::istream& InputStream) {
+std::vector<KeyType> ReadDataAndCapacities(std::vector<SCacheLevelConfig>& LevelConfigs, std::istream& InputStream) {
     for (std::size_t Index = 0; Index < LevelConfigs.size(); ++Index) {
         int Capacity;
         CHECK(InputStream >> Capacity,
@@ -21,11 +21,11 @@ std::vector<int> ReadDataAndCapacities(std::vector<SCacheLevelConfig>& LevelConf
     CHECK(InputStream >> DataCount,
           "В входном потоке нету данных после емкостей для кешей.\n");
 
-    std::vector<int> DataStream;
+    std::vector<KeyType> DataStream;
     DataStream.reserve(DataCount);
 
     for (std::size_t DataIndex = 0; DataIndex < DataCount; ++DataIndex) {
-        int Value;
+        KeyType Value;
         CHECK(InputStream >> Value,
               "Во входных данных заявлено " + std::to_string(DataCount) +
               " данных, но их не хватает: остановился на номере " +

@@ -2,26 +2,19 @@
 
 #include <cstddef>
 #include <stdexcept>
+#include <optional>
 #include <variant>
 #include <vector>
 
 #include "CacheTypes.h"
 #include "CacheLevel.h"
-#include "LruCache.h"
-#include "LfuCache.h"
-#include "TwoQCache.h"
-#include "LirsCache.h"
-#include "IdealCache.h"
+#include "LruCache.hpp"
+#include "LfuCache.hpp"
+#include "TwoQCache.hpp"
+#include "LirsCache.hpp"
+#include "IdealCache.hpp"
 #include "../MyCppLibs/sassert.h"
 
-// Один уровень иерархии — ровно один из шести конкретных типов. Все они
-// наследуют TCacheLevelBase, то есть гарантированно умеют
-// Contains/GetCapacity/GetAlgorithm/NotifyStreamPosition/Insert, поэтому
-// обобщённая лямбда в std::visit одинаково работает с любым из них.
-//
-// std::variant вместо "виртуальный интерфейс + unique_ptr": тип уровня
-// известен статически, уровень лежит в векторе по значению (без кучи),
-// диспетчеризация разворачивается компилятором, vtable не создаётся.
 template <typename KeyType, typename PageType>
 using TCacheLevel = std::variant<
     TLruCache<KeyType,  PageType>,
@@ -46,16 +39,22 @@ public:
 
     template <typename F> bool FindInsert(const KeyType& Key, F SlowGetPage) {
         bool bAnyHit = false;
+        std::optional<PageType> Page;
         for (std::size_t Index = 0; Index < Levels_.size(); ++Index) {
-            const bool bContains = std::visit([&Key](const auto &Impl){return Impl.Contains(Key);}, Levels_[Index]);
-            if (bContains) {
+            const PageType* FoundPage = std::visit(
+                [&Key](const auto& Impl) { return Impl.GetPage(Key); }, Levels_[Index]);
+            if (FoundPage) {
+                // Copy before insertion: cascading evictions may remove the source entry.
+                Page = *FoundPage;
                 ++HitCounts_[Index];
                 bAnyHit = true;
                 break;
             }
         }
 
-        insert(0, Key, SlowGetPage);
+        if (!Page)
+            Page = SlowGetPage(Key);
+        insert(0, Key, *Page);
         return bAnyHit;
     }
 
@@ -86,20 +85,20 @@ private:
         }
     }
 
-    template <typename F> void insert(std::size_t LevelIndex, const KeyType& Key, F SlowGetPage) {
+    void insert(std::size_t LevelIndex, const KeyType& Key, const PageType& Page) {
         if (LevelIndex >= Levels_.size()) {
             return;
         }
 
-        const SCacheEviction<KeyType> EvictedKey = std::visit(
-            [&Key, &SlowGetPage](auto& Impl) { // lambda
-                return Impl.Insert(Key, SlowGetPage); 
+        const SCacheEviction<KeyType, PageType> EvictedKey = std::visit(
+            [&Key, &Page](auto& Impl) {
+                return Impl.Insert(Key, [&Page](const KeyType&) { return Page; });
             },
             Levels_[LevelIndex] // variant
         );
 
         if (EvictedKey.WasEvicted) {
-            insert(LevelIndex + 1, EvictedKey.EvictedKey, SlowGetPage);
+            insert(LevelIndex + 1, EvictedKey.EvictedKey, EvictedKey.EvictedPage.value());
         }
     }
 
@@ -122,8 +121,8 @@ class TCacheIdealHierarchy {
             }
             return hit;
         }
-        std::size_t HitCount_;
 
+        std::size_t HitCount_;
     private:
         TIdealCache<KeyType, PageType> Cache_;
 };

@@ -14,7 +14,7 @@ def save(name, data):
 # ---------------------------------------------------------------
 def gen_cycles():
     data = []
-    for size in (8, 20, 45):
+    for size in (8, 16, 24, 45, 90, 100):
         loop = list(range(1000, 1000 + size))
         for _ in range(100):
             data += loop

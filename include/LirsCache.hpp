@@ -4,10 +4,9 @@
 #include <cassert>
 #include <list>
 #include <optional>
-#include <unordered_map>
 
 #include "../MyCppLibs/sassert.h"
-#include "CacheLevel.h"
+#include "RealCacheBase.hpp"
 
 // Запись LIRS. "Призрачность" тут не позиция в списке, а флаг Resident:
 // нерезидентный HIR-ключ продолжает жить в стеке S как история обращений,
@@ -32,21 +31,21 @@ struct SLirsEntry {
 };
 
 template <typename KeyType, typename PageType>
-class TLirsCache {
-    using Eviction = SCacheEviction<KeyType>;
-    using TMap     = typename std::unordered_map<KeyType, SLirsEntry<KeyType, PageType>>;
-
-    TMap Entries_;
+class TLirsCache : public TRealCacheBase<KeyType, PageType, SLirsEntry<KeyType, PageType>> {
+    using Base = TRealCacheBase<KeyType, PageType, SLirsEntry<KeyType, PageType>>;
+    using typename Base::Eviction;
+    using typename Base::TMap;
     std::size_t LirsCapacity_ = 0;
     std::size_t HirsCapacity_ = 0;
     std::size_t LirCount_     = 0;
 
     std::list<KeyType> Stack_;
     std::list<KeyType> QueueList_;
-    std::size_t Capacity_;
 
 public:
-    explicit TLirsCache(std::size_t Capacity) : Capacity_(Capacity) {
+    ECacheAlgorithm GetAlgorithm() const override { return ECacheAlgorithm::Lirs; }
+
+    explicit TLirsCache(std::size_t Capacity) : Base(Capacity) {
         CHECK_EX(Capacity >= 2, std::invalid_argument, "Ошибка создания LIRS кеша: "
                                                        "нельзя создать кеш с емкостью меньше 2");
 
@@ -54,14 +53,9 @@ public:
         LirsCapacity_ = Capacity - HirsCapacity_;
     }
 
-    bool Contains(const KeyType& Key) const {
-        const auto FoundEl = Entries_.find(Key);
-        return FoundEl != Entries_.end() && FoundEl->second.Resident;
-    }
-
     template <typename F> Eviction Insert(const KeyType& Key, F SlowGetPage) {
-        const auto FoundIt      = Entries_.find(Key);
-        const bool bKeyExists   = (FoundIt != Entries_.end());
+        const auto FoundIt      = this->Entries_.find(Key);
+        const bool bKeyExists   = (FoundIt != this->Entries_.end());
         const bool bKeyResident = bKeyExists && FoundIt->second.Resident;
 
         Eviction Result;
@@ -90,7 +84,7 @@ public:
             // FoundIt здесь == end(), а вставка могла сделать рехеш —
             // берём итератор заново.
             Result = InsertBrandNewKey(Key);
-            Entries_.find(Key)->second.Page = SlowGetPage(Key);
+            this->Entries_.find(Key)->second.Page = SlowGetPage(Key);
         }
         return Result;
     }
@@ -110,7 +104,7 @@ private:
     }
 
     void MoveToStackTop(const KeyType& Key) {
-        const auto It = Entries_.find(Key);
+        const auto It = this->Entries_.find(Key);
         if (!It->second.InStack) {
             PushToStackTop(It, Key);
             return;
@@ -132,7 +126,7 @@ private:
     }
 
     void TouchQueue(const KeyType& Key) {
-        const auto It = Entries_.find(Key);
+        const auto It = this->Entries_.find(Key);
         RemoveFromQueueIfPresent(It);
         PushToQueueFront(It, Key);
     }
@@ -143,25 +137,23 @@ private:
             return Result;
 
         const KeyType EvictedKey = QueueList_.back();
-        const auto EvictedIt = Entries_.find(EvictedKey);
+        const auto EvictedIt = this->Entries_.find(EvictedKey);
+        Result = this->ExtractEviction(EvictedKey);
 
         QueueList_.pop_back();
         EvictedIt->second.InQueue  = false;
         EvictedIt->second.Resident = false;
-        EvictedIt->second.Page.reset();
 
         if (!EvictedIt->second.InStack)
-            Entries_.erase(EvictedIt);
+            this->Entries_.erase(EvictedIt);
 
-        Result.WasEvicted = true;
-        Result.EvictedKey = EvictedKey;
         return Result;
     }
 
     void PruneStack() {
         while (!Stack_.empty()) {
             const KeyType BottomKey = Stack_.back();
-            const auto It = Entries_.find(BottomKey);
+            const auto It = this->Entries_.find(BottomKey);
 
             if (It->second.IsLIR)
                 break;
@@ -170,13 +162,13 @@ private:
             It->second.InStack = false;
 
             if (!It->second.Resident && !It->second.InQueue)
-                Entries_.erase(It);
+                this->Entries_.erase(It);
         }
     }
 
     Eviction DemoteStackBottom() {
         const KeyType VictimKey = Stack_.back();
-        const auto VictimIt = Entries_.find(VictimKey);
+        const auto VictimIt = this->Entries_.find(VictimKey);
 
         RemoveFromStack(VictimIt);
         VictimIt->second.IsLIR = false;
@@ -191,7 +183,7 @@ private:
     }
 
     Eviction PromoteToLir(const KeyType& Key) {
-        const auto It = Entries_.find(Key);
+        const auto It = this->Entries_.find(Key);
 
         RemoveFromQueueIfPresent(It);
         MoveToStackTop(Key);
@@ -211,7 +203,7 @@ private:
     }
 
     Eviction InsertBrandNewKey(const KeyType& Key) {
-        auto [It, bInserted] = Entries_.try_emplace(Key);
+        auto [It, bInserted] = this->Entries_.try_emplace(Key);
         It->second.Resident = true;
 
         Eviction Result;

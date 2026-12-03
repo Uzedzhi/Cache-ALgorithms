@@ -7,8 +7,7 @@
 #include "../include/InputReader.h"
 #include "../include/MultiLevelCache.h"
 
-using KeyType  = int;
-using PageType = int;
+using PageType = KeyType;
 
 void PrintResults(const TCacheRealHierarchy<KeyType,  PageType>& RealCacheHierarchy,
                   const TCacheIdealHierarchy<KeyType, PageType>& IdealCacheHierarchy,
@@ -45,7 +44,7 @@ int main(int argc, char* argv[]) {
         TCacheIdealHierarchy<KeyType, PageType> IdealCacheHierarchy(RealCacheHierarchy.GetSumCapacities(), DataStream);
 
         for (std::size_t i = 0; i < DataStream.size(); ++i) {
-            int Key = DataStream[i];
+            const KeyType Key = DataStream[i];
 
             RealCacheHierarchy.FindInsert(Key, SlowGetPage);
             IdealCacheHierarchy.FindInsert(Key, i, SlowGetPage);
